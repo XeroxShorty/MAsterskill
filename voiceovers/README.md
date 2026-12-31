@@ -10,7 +10,7 @@ Synthetic English voiceovers generated with our own Gemini TTS system (`en-US`, 
 |---|---:|---:|
 | `040-avalanche` | 39.77 s | 86 |
 | `041-sukuna-finger` | 34.30 s | 86 |
-| `042-house-fire` | 35.22 s | 84 |
+| `042-rabies` | 33.18 s | 86 |
 | `043-scabies` | 33.09 s | 84 |
 
 Raw URLs for the production prompt's `VOICE_FILE` (exact repo path works too):
@@ -18,7 +18,7 @@ Raw URLs for the production prompt's `VOICE_FILE` (exact repo path works too):
 ```
 voiceovers/040-avalanche.mp3
 voiceovers/041-sukuna-finger.mp3
-voiceovers/042-house-fire.mp3
+voiceovers/042-rabies.mp3
 voiceovers/043-scabies.mp3
 ```
 
