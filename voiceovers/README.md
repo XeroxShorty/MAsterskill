@@ -12,6 +12,8 @@ Synthetic English voiceovers generated with our own Gemini TTS system (`en-US`, 
 | `041-sukuna-finger` | 34.30 s | 86 |
 | `042-rabies` | 33.18 s | 86 |
 | `043-scabies` | 33.09 s | 84 |
+| `044-rip-current` | 33.93 s | 88 |
+| `045-mono` | 35.50 s | 87 |
 
 Raw URLs for the production prompt's `VOICE_FILE` (exact repo path works too):
 
@@ -20,8 +22,11 @@ voiceovers/040-avalanche.mp3
 voiceovers/041-sukuna-finger.mp3
 voiceovers/042-rabies.mp3
 voiceovers/043-scabies.mp3
+voiceovers/044-rip-current.mp3
+voiceovers/045-mono.mp3
 ```
 
 Notes:
-- One take each. Synthetic voice — use YouTube's altered/synthetic content disclosure when uploading.
+- One selected take per release; alternate takes remain local.
+- Synthetic voice — use YouTube's altered/synthetic content disclosure when uploading.
 - The earlier ElevenLabs MP3s were removed from the repository tree (they remain only in older git history).
