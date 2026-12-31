@@ -1,14 +1,27 @@
 # Voiceovers
 
-Synthetic English voiceovers generated with our own Gemini TTS system (`en-US`, voice `Puck`, free tier). Each WAV is paired with its exact spoken script in the `.txt` file of the same name.
+Synthetic English voiceovers generated with our own Gemini TTS system (`en-US`, voice `Puck`, free tier). Each take ships as:
 
-| Take | Duration | Spoken words | Script |
-|---|---:|---:|---|
-| `040-avalanche.wav` | 39.77 s | 86 | `040-avalanche.txt` |
-| `041-sukuna-finger.wav` | 34.30 s | 86 | `041-sukuna-finger.txt` |
-| `042-house-fire.wav` | 35.22 s | 84 | `042-house-fire.txt` |
-| `043-scabies.wav` | 33.09 s | 84 | `043-scabies.txt` |
+- `NNN-slug.mp3` — 48 kHz mono MP3, the file to use as `VOICE_FILE` / `assets/voice.mp3`
+- `NNN-slug.wav` — original 24 kHz 16-bit mono WAV master
+- `NNN-slug.txt` — exact spoken script
+
+| Take | MP3 duration | Spoken words |
+|---|---:|---:|
+| `040-avalanche` | 39.77 s | 86 |
+| `041-sukuna-finger` | 34.30 s | 86 |
+| `042-house-fire` | 35.22 s | 84 |
+| `043-scabies` | 33.09 s | 84 |
+
+Raw URLs for the production prompt's `VOICE_FILE` (exact repo path works too):
+
+```
+voiceovers/040-avalanche.mp3
+voiceovers/041-sukuna-finger.mp3
+voiceovers/042-house-fire.mp3
+voiceovers/043-scabies.mp3
+```
 
 Notes:
-- 24 kHz, 16-bit mono WAV, one take each. Synthetic voice — use YouTube's altered/synthetic content disclosure when uploading.
-- The earlier ElevenLabs MP3s are no longer in the repository tree (they remain only in older git history).
+- One take each. Synthetic voice — use YouTube's altered/synthetic content disclosure when uploading.
+- The earlier ElevenLabs MP3s were removed from the repository tree (they remain only in older git history).
