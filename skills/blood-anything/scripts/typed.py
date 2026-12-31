@@ -1,0 +1,267 @@
+"""Run the pinned compiler in a subprocess. Cargo inputs are trusted code."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+import bridge
+import cargo_workspace
+from ba import require
+
+DRIVER = Path(__file__).resolve().parent.parent / "rustc"
+TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").read_text())[1]
+
+
+# Audited releases and archive checksums from the pinned Cargo lockfiles.
+INTRINSICS = {
+    "anyhow": [
+        ("1.0.87", "10f00e1f6e58a40e807377c75c6a7f97bf9044fab57816f2414e6f5f4499d7b8", "src/lib.rs"),
+        ("1.0.91", "c042108f3ed77fd83760a5fd79b53be043192bb3b9dba91d8c574c0ada7850c8", "src/lib.rs"),
+        ("1.0.98", "e16d2d3311acee920a9eb8d33b8cbc1787ce4a264e85f964c2404b969bdcd487", "src/lib.rs"),
+    ],
+    "byteorder-lite": [("0.1.0", "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495", "src/io.rs")],
+    "bytemuck": [("1.25.2", "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797", "src/lib.rs")],
+    "memchr": [
+        ("2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36", "src/memchr.rs"),
+        ("2.8.3", "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98", "src/memchr.rs"),
+    ],
+    "itoa": [("1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4", "src/lib.rs")],
+    "zmij": [("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs")],
+    "num-bigint": [("0.4.8", "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367", "src/lib.rs")],
+}
+
+RAND_0_10_5 = ("0.10.5", "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7", "src/lib.rs")
+
+
+def verified_source(units, name, version, checksum, definition):
+    targets = {(unit["pkg_id"], unit["target"]["src_path"]) for unit in units
+               if unit["target"]["name"] == name.replace("-", "_")}
+    if len(targets) != 1:
+        return None
+    package, entry = targets.pop()
+    if package != f"registry+https://github.com/rust-lang/crates.io-index#{name}@{version}":
+        return None
+    root = Path(entry).parent.parent
+    if Path(entry) != root / "src/lib.rs" or root.name != f"{name}-{version}":
+        return None
+    # Cargo can reuse a modified registry tree. Verify both the archive
+    # and the extracted modules called by the public entry points.
+    archive = root.parents[2] / "cache" / root.parent.name / (root.name + ".crate")
+    with archive.open("rb") as stream:
+        if hashlib.sha256(stream.read()).hexdigest() != checksum:
+            return None
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r:gz") as crate:
+            for item in crate:
+                if item.isfile() and (root.parent / item.name).read_bytes() != crate.extractfile(item).read():
+                    return None
+    return str(root / definition)
+
+
+def verify_rand_config(units, env):
+    matches = [unit for unit in units if unit["target"]["name"] == "rand"]
+    if len(matches) != 1:
+        return
+    features = set(matches[0].get("features", []))
+    # `thread_rng` proves the canonical handle exists. `unbiased` selects a
+    # different integer sampler and therefore a different consumption order;
+    # the lowering is only proven for the default biased sampler.
+    if "thread_rng" not in features or "unbiased" in features:
+        return
+    try:
+        verified = verified_source(units, "rand", *RAND_0_10_5)
+    except (OSError, ValueError, KeyError, IndexError, tarfile.TarError):
+        return
+    if verified:
+        env["BA_RAND_0_10_5_BIASED"] = "1"
+
+
+def verify_intrinsics(command, cwd, env):
+    # Use the same root, features and Cargo config as the translation. A
+    # path patch can keep both the crate name and the package version.
+    try:
+        units = json.loads(subprocess.check_output(
+            [*command, "-Zunstable-options", "--unit-graph"], cwd=cwd, env=env,
+            stderr=subprocess.DEVNULL, timeout=120,
+        ))["units"]
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return
+    for name, releases in INTRINSICS.items():
+        for release in releases:
+            try:
+                verified = verified_source(units, name, *release)
+            except (OSError, ValueError, KeyError, IndexError, tarfile.TarError):
+                continue
+            if verified:
+                env["BA_VERIFIED_" + name.upper().replace("-", "_")] = verified
+                break
+    verify_rand_config(units, env)
+
+
+def analyze(source, stage, edition, workspace=False):
+    rustup = ["rustup", "run", TOOLCHAIN]
+    sysroot = subprocess.check_output(
+        [*rustup, "rustc", "--print", "sysroot"], cwd=DRIVER, text=True, timeout=30
+    ).strip()
+    target = DRIVER / "target"
+    # Build the host wrapper independently of the crate being translated.
+    # Target flags can otherwise rebuild and replace the shared executable
+    # between Cargo invocations for different input crates.
+    driver_env = os.environ.copy()
+    driver_env.pop("RUSTFLAGS", None)
+    driver_env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    subprocess.run(
+        [*rustup, "cargo", "build", "--locked", "--quiet", "--target-dir", target],
+        cwd=DRIVER, env=driver_env, check=True, timeout=180,
+    )
+    driver = target / "debug" / ("ba-rustc.exe" if os.name == "nt" else "ba-rustc")
+    report = stage / "hir.json"
+    env = dict(os.environ, BA_SYSROOT=sysroot, BA_REPORT=str(report))
+    env.pop("BA_CARGO", None)
+    env.pop("BA_WORKSPACE", None)
+    for name in INTRINSICS:
+        env.pop("BA_VERIFIED_" + name.upper().replace("-", "_"), None)
+    env.pop("BA_RAND_0_10_5_BIASED", None)
+    loader = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
+    lib = Path(sysroot) / ("bin" if os.name == "nt" else "lib")
+    env[loader] = os.pathsep.join(filter(None, [str(lib), env.get(loader)]))
+    if source.name == "Cargo.toml":
+        # A unique extra argument invalidates Cargo's cached target even on repeated runs.
+        marker = "--cfg=ba_translate_" + secrets.token_hex(8)
+        # Dependency bodies are inspected as MIR, not machine code. Preserve
+        # calls to formatting and other recognized operations: inlined MIR
+        # can expose their private raw-pointer representations and make an
+        # otherwise proven operation untranslatable. This changes analysis
+        # only; Rust oracle execution keeps the caller's original flags.
+        analysis_flags = ["-Zalways-encode-mir", "-Zinline-mir=no"]
+        config = []
+        if "CARGO_ENCODED_RUSTFLAGS" in env:
+            encoded = env["CARGO_ENCODED_RUSTFLAGS"]
+            env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(filter(None, [encoded, *analysis_flags]))
+        elif "RUSTFLAGS" in env:
+            env["RUSTFLAGS"] = " ".join(filter(None, [env["RUSTFLAGS"], *analysis_flags]))
+        else:
+            config = ["--config", "build.rustflags=" + json.dumps(analysis_flags)]
+        cargo = [*rustup, "cargo", *config]
+        action = ["check", "--workspace"] if workspace else ["rustc", "--lib", "--profile", "check"]
+        command = [*cargo, *action, "--manifest-path", source]
+        verify_intrinsics(command, source.parent, env)
+        env.update(RUSTC_WORKSPACE_WRAPPER=str(driver), BA_CARGO=marker)
+        if workspace:
+            return cargo_workspace.analyze_workspace(source, stage, rustup, config, env)
+        cmd = [*command, "--quiet", "--", marker]
+    else:
+        cmd = [driver, source, "--crate-type=lib", "--crate-name=ba_input",
+               "--edition=" + edition, "--emit=metadata", "--out-dir", stage]
+    subprocess.run(cmd, cwd=source.parent, env=env, check=True, timeout=600)
+    require(report.is_file(), "rustc did not analyze a library target")
+    return json.loads(report.read_text())
+
+
+def translate(args, verify):
+    source = args.source.resolve()
+    require(
+        source.is_file() and (source.suffix == ".rs" or source.name == "Cargo.toml"),
+        "expected a Rust crate root or Cargo.toml",
+    )
+    require(not args.implementation and not args.ast, "--rustc is a separate translation mode")
+    require(not args.workspace or source.name == "Cargo.toml", "--workspace requires Cargo.toml")
+    require(not args.batch or args.verify, "--rustc --batch requires --verify")
+    require(not args.verify or source.suffix == ".rs", "verification requires a standalone .rs file")
+    with tempfile.TemporaryDirectory(dir=args.target.parent) as tmp:
+        stage = Path(tmp).resolve()
+        pkg = stage / "port"
+        original = source.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        result = analyze(source, stage, args.edition, args.workspace)
+        require(digest == hashlib.sha256(source.read_bytes()).hexdigest(), "source changed")
+        items = result["functions"]
+        # Derived implementations are emitted so callers can use them, but
+        # they are not inventory and never count as translated or blocked.
+        derived = result.pop("derived", [])
+        if not args.workspace:
+            result["tokens"] = cargo_workspace.token_estimate({**result, "derived": derived})
+        translated = [item for item in items if not item["todo"]]
+        header = "namespace baport\n\n"
+        definitions = result.pop("definitions")
+        exports = {}
+        public = []
+        standalone = [] if args.workspace else items + derived
+        for item in standalone:
+            code = item.pop("code")
+            if args.verify and item["verifiable"]:
+                try:
+                    interface = bridge.signatures(code, False)
+                except ValueError as error:
+                    # Rust and Blood identifiers can exceed the host ABI grammar.
+                    item.update(verifiable=False, verification_skip=str(error))
+                else:
+                    exports.update(interface)
+                    public.append(code)
+                    continue
+            definitions.append(code)
+        if args.verify:
+            require(exports, "no public root functions with a numeric verification ABI")
+            require(
+                1 <= args.count <= 1000 and args.count * len(exports) <= 5000,
+                "invalid verification size",
+            )
+            bridge.generate(source, pkg, interface=exports, batch=args.batch or args.bench)
+            module_text = header + "\n\n".join(definitions) + "\n"
+            public_text = header + "\n\n".join(public) + "\n"
+            (pkg / "module.blood").write_text(module_text)
+            (pkg / "port.blood").write_text(public_text)
+            # Extern service symbols bind the system libm, the same library
+            # Rust std calls: they join the manifest so the link resolves.
+            externs = sorted(set(re.findall(r'fn \w+\([^)]*\) -> (?:f(?:32|64)|BaAppleSinCos(?:32|64)) = "([^"]+)"', module_text + public_text)))
+            if externs:
+                manifest_path = pkg / "package.blood"
+                manifest = manifest_path.read_text()
+                match = re.search(r"symbols: (\[[^\]]*\])", manifest)
+                if match:
+                    existing = json.loads(match.group(1))
+                    merged = sorted(set(existing) | set(externs))
+                    manifest = manifest[:match.start()] + "symbols: " + json.dumps(merged) + manifest[match.end():]
+                    manifest_path.write_text(manifest)
+            # Compile the same crate root used for HIR analysis. Nesting it in
+            # the harness changes crate:: paths and macro visibility.
+            compiler = ("rustup", "run", TOOLCHAIN, "rustc")
+            library = stage / "libba_input.rlib"
+            subprocess.run(
+                [*compiler, "--edition", args.edition, "--crate-name", "ba_input",
+                 "--crate-type", "rlib", "-C", "overflow-checks=yes",
+                 # Keep cfg(debug_assertions) aligned with standalone HIR analysis under -O.
+                 *(["-O", "-C", "debug-assertions=yes"] if args.bench else []),
+                 "-", "-o", library],
+                input=original, cwd=source.parent, check=True, timeout=120,
+            )
+            verify(
+                pkg, "pub use ba_input::*;", exports, args.count, args.seed,
+                bench=args.bench, edges=args.edges, edition=args.edition,
+                compiler=(*compiler, "--extern", f"ba_input={library}"),
+            )
+        elif not args.workspace:
+            cargo_workspace.write_package(pkg, {"port.blood": header + "\n\n".join(definitions) + "\n"})
+        result["derived"] = [
+            {key: value for key, value in item.items() if key != "code"} for item in derived
+        ]
+        result.update(
+            parser="rustc_driver", toolchain=TOOLCHAIN, source_sha256=digest, origin=source.name,
+            directory=str(args.target), symbols=[item["name"] for item in translated],
+            translated=len(translated), blocked=len(items) - len(translated),
+            needs_port=bool(len(items) != len(translated) or result["diagnostics"]
+                            or result.get("skipped_packages")),
+            verified_symbols=list(exports), verified_samples=args.count * len(exports),
+            seed=args.seed, edges=args.edges, edition=args.edition if source.suffix == ".rs" else None,
+        )
+        (pkg / "translation.json").write_text(json.dumps(result, indent=2) + "\n")
+        require(not args.target.exists() and not args.target.is_symlink(), "target exists")
+        pkg.rename(args.target)
+        print(json.dumps({key: value for key, value in result.items() if key != "functions"}))
