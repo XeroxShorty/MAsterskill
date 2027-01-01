@@ -14,6 +14,8 @@ Synthetic English voiceovers generated with our own Gemini TTS system (`en-US`, 
 | `043-scabies` | 33.09 s | 84 |
 | `044-rip-current` | 33.93 s | 88 |
 | `045-mono` | 35.50 s | 87 |
+| `046-quicksand` | 31.05 s | 86 |
+| `047-spider-eggs` | 32.78 s | 86 |
 
 Raw URLs for the production prompt's `VOICE_FILE` (exact repo path works too):
 
@@ -24,6 +26,8 @@ voiceovers/042-rabies.mp3
 voiceovers/043-scabies.mp3
 voiceovers/044-rip-current.mp3
 voiceovers/045-mono.mp3
+voiceovers/046-quicksand.mp3
+voiceovers/047-spider-eggs.mp3
 ```
 
 Notes:
